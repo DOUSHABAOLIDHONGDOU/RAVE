@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments and editor state
+.venv/
+.venvs/
+venv/
+.env
+.env.*
+.idea/
+.vscode/
+
+# Private credentials
+*.pem
+*.key
+*credentials*
+*secrets*
+
+# Models, datasets, and generated artifacts
+checkpoints/
+models/
+data/
+outputs/
+results/
+logs/
+third_party/
+.hf_cache/
+wandb/
+
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.jsonl
+*.csv
+*.tsv
+*.parquet
+*.arrow
+*.xlsx
+*.log
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.pdf
+
+# Local run configuration
+api_config*.json
+*_events.json
+*_events.jsonl

@@ -1,0 +1,15 @@
+RAVE
+Copyright 2026 RAVE Authors
+
+The evaluation launchers interoperate with the following upstream projects,
+which are not redistributed in this repository:
+
+- DeepEyesV2, Visual-Agent, Apache License 2.0
+  https://github.com/Visual-Agent/DeepEyesV2
+- PyVision-RL, RAGEN.AI / Agents-X, MIT License
+  https://github.com/agents-x-project/PyVision-RL
+- Pixel-Reasoner, TIGER Lab, MIT License
+  https://github.com/TIGER-AI-Lab/Pixel-Reasoner
+
+Model checkpoints and benchmark datasets are governed by their own licenses
+and terms of use.

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rave-visual-attention"
+version = "0.1.0"
+description = "Inference-time attention reallocation for multi-step visual tool use"
+readme = "README.md"
+requires-python = ">=3.10,<3.12"
+license = {text = "Apache-2.0"}
+authors = [{name = "RAVE Authors"}]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+]
+
+[tool.setuptools]
+packages = ["rave", "evaluation", "evaluation.pixel_reasoner"]

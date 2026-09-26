@@ -1,0 +1,11 @@
+torch==2.7.0
+transformers==4.54.0
+vllm==0.9.1
+flash-attn==2.7.4.post1
+qwen-vl-utils
+accelerate
+numpy==1.26.4
+pandas==2.3.2
+Pillow==12.3.0
+requests==2.32.5
+openpyxl
