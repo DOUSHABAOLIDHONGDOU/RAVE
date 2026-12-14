@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/algorithm.md"><strong>Method</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#method"><strong>Method</strong></a> &nbsp;&middot;&nbsp;
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;&middot;&nbsp;
   <a href="#models"><strong>Models</strong></a> &nbsp;&middot;&nbsp;
   <a href="#evaluation"><strong>Evaluation</strong></a> &nbsp;&middot;&nbsp;
@@ -19,6 +19,8 @@
   </a>
 </p>
 
+## Method
+
 **The last crop can leave out the answer.** In the example above, the latest
 crop shows only the tree, even though the original image clearly shows a
 giraffe. RAVE helps the model use what it saw earlier without changing its
@@ -30,7 +32,6 @@ weights or requesting another crop.
 
 The [controller](rave/server.py) operates at **layer 14** for the first
 **32 decoding steps** after each visual tool return by default.
-[Algorithm and implementation details](docs/algorithm.md)
 
 ## Quick start
 
@@ -182,5 +183,4 @@ Do not attribute the effect of an extra answer request to attention reallocation
 ## License
 
 RAVE is released under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE)
-for upstream projects. We do not redistribute checkpoints, benchmark data,
-generated predictions or experimental results.
+for upstream projects.
