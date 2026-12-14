@@ -67,6 +67,10 @@ dist/
 *.webp
 *.pdf
 
+# The paper's method diagram and its GitHub preview, not other renderings.
+!docs/assets/fig-method-1.pdf
+!docs/assets/fig-method-1.png
+
 # Local run configuration
 api_config*.json
 *_events.json

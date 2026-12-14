@@ -18,6 +18,8 @@ class TestSourceTree(unittest.TestCase):
         # Check the release, not a local user's datasets, outputs or upstream checkouts.
         files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True)
         allowed = {".py", ".md", ".toml", ".txt"}
+        exceptions = {".gitignore", "LICENSE", "NOTICE",
+                      "docs/assets/fig-method-1.pdf", "docs/assets/fig-method-1.png"}
         unexpected = [p for p in files.split("\0") if p and Path(p).suffix not in allowed
-                      and p not in {".gitignore", "LICENSE", "NOTICE"}]
+                      and p not in exceptions]
         self.assertEqual(unexpected, [])

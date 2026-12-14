@@ -1,17 +1,38 @@
-# RAVE
+<h1 align="center">RAVE</h1>
 
-RAVE is an inference-time method for multi-step visual reasoning. After a
-visual tool returns an image, it reallocates excess attention from the latest
-observation to diverse, under-attended tokens from earlier images. It does not
-change the model weights or require extra visual tool calls.
+<p align="center">
+  <strong>Rebalancing Attention over Visual Evidence</strong><br>
+  Training-free mitigation of visual recency bias in multi-step visual reasoning
+</p>
 
-This release evaluates **Pixel-Reasoner-7B**, **DeepEyesV2-7B** and
-**PyVision-Image-7B** on **HallusionBench** and **OCRBench**. It includes the
-[attention controller](rave/server.py), [algorithm notes](docs/algorithm.md),
-the three agents' adapters and the scoring code. We do not redistribute
-datasets, model weights, generated predictions, logs or experimental results.
+<p align="center">
+  <a href="docs/algorithm.md"><strong>Method</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#models"><strong>Models</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#evaluation"><strong>Evaluation</strong></a> &nbsp;&middot;&nbsp;
+  <a href="docs/assets/fig-method-1.pdf"><strong>Figure PDF</strong></a>
+</p>
 
-## Setup
+<p align="center">
+  <a href="docs/assets/fig-method-1.pdf">
+    <img src="docs/assets/fig-method-1.png" width="100%" alt="RAVE caps excessive attention on the most recent crop and redistributes it to earlier visual evidence, recovering a detail missing from the last crop.">
+  </a>
+</p>
+
+**The last crop can leave out the answer.** In the example above, the latest
+crop shows only the tree, even though the original image clearly shows a
+giraffe. RAVE helps the model use what it saw earlier without changing its
+weights or requesting another crop.
+
+| (a) Recycle attention | (b) Restore earlier evidence |
+| :--- | :--- |
+| Find the maximum-curvature point on the ranked attention curve. Reclaim only the attention above that cutoff. | Redistribute the reclaimed attention to earlier tokens, favoring diverse visual content that received little attention. |
+
+The [controller](rave/server.py) operates at **layer 14** for the first
+**32 decoding steps** after each visual tool return by default.
+[Algorithm and implementation details](docs/algorithm.md)
+
+## Quick start
 
 Use Linux, Python 3.10 and a CUDA-capable GPU. From the repository root:
 
@@ -24,21 +45,30 @@ python rave/server.py --self-test
 python -m unittest discover -s tests
 ```
 
+The self-test and unit tests do not require checkpoints or benchmark data.
 The RAVE endpoint uses PyTorch SDPA. PyVision imports vLLM even in API mode.
 The experiment environment also had FlashAttention 2.7.4.post1 installed;
 the RAVE endpoint does not require a separate FlashAttention build.
 
+## Models
+
 Place weights under `checkpoints/` using the folder names below, or supply
 `--model /path/to/checkpoint` to any adapter.
 
-| Adapter | Checkpoint | Default folder |
+| Model and adapter | Checkpoint | Default folder |
 |---|---|---|
-| `pixelreasoner` | `TIGER-Lab/PixelReasoner-RL-v1` | `PixelReasoner-RL-v1` |
-| `deepeyesv2` | `honglyhly/DeepEyesV2_7B_1031` | `DeepEyesV2_7B_1031` |
-| `pyvision` | `Agents-X/PyVision-Image-7B-RL` | `PyVision-Image-7B-RL` |
+| [Pixel-Reasoner-7B](evaluation/pixelreasoner.py) | [TIGER-Lab/PixelReasoner-RL-v1](https://huggingface.co/TIGER-Lab/PixelReasoner-RL-v1) | `PixelReasoner-RL-v1` |
+| [DeepEyesV2-7B](evaluation/deepeyesv2.py) | [honglyhly/DeepEyesV2_7B_1031](https://huggingface.co/honglyhly/DeepEyesV2_7B_1031) | `DeepEyesV2_7B_1031` |
+| [PyVision-Image-7B](evaluation/pyvision.py) | [Agents-X/PyVision-Image-7B-RL](https://huggingface.co/Agents-X/PyVision-Image-7B-RL) | `PyVision-Image-7B-RL` |
 
-Pixel-Reasoner uses the included crop loop. For the other two adapters, use
-the pinned agent sources below. PyVision needs the **evaluation repository**.
+Pixel-Reasoner uses the included crop loop. DeepEyesV2 and PyVision also need
+the upstream agents. Run tool-enabled evaluation in an isolated environment
+without credentials or private files; the agents execute generated code.
+
+<details>
+<summary><strong>DeepEyesV2 and PyVision: install the upstream agents</strong></summary>
+
+PyVision needs the **evaluation repository**. Use the following pinned revisions:
 
 ```bash
 mkdir -p third_party
@@ -52,9 +82,9 @@ Alternatively set `DEEPEYES_ROOT` and `PYVISION_ROOT` to those checkouts.
 DeepEyesV2 needs the upstream [Jupyter sandbox](https://github.com/Visual-Agent/DeepEyesV2#code-sandbox).
 Run it separately and set `--sandbox-url` if it does not listen on
 `http://127.0.0.1:18901/jupyter_sandbox`. The adapter initializes the sandbox
-with image bytes. PyVision uses its own Python executor. Run tool-enabled
-evaluation in an isolated environment without credentials or access to
-private files; generated code is untrusted.
+with image bytes. PyVision uses its own Python executor.
+
+</details>
 
 ## Input manifests
 
@@ -84,20 +114,35 @@ Use `--validate` or `--dry-run` instead of `--run` to check inputs or print the
 server command without loading a checkpoint. Override an input with
 `--manifest /path/to/manifest.json`.
 
+### HallusionBench
+
 ```bash
 python -m evaluation.pixelreasoner --dataset hallusionbench --run
 python -m evaluation.deepeyesv2    --dataset hallusionbench --run
 python -m evaluation.pyvision      --dataset hallusionbench --run
+```
 
+### OCRBench
+
+```bash
 python -m evaluation.pixelreasoner --dataset ocrbench --run
 python -m evaluation.deepeyesv2    --dataset ocrbench --run
 python -m evaluation.pyvision      --dataset ocrbench --run
 ```
 
-Defaults: `--gpu 0`, `--port 8019`, `--seed 44`, `--temperature 0.1`,
-`--attention-layer 14` (one-indexed), `--controlled-tokens 32`, all query heads
-and full greedy selection. Different simultaneous runs need different ports.
-Use [rave/server.py](rave/server.py) for the paper controller.
+<details>
+<summary><strong>Runtime defaults for both benchmarks</strong></summary>
+
+| Setting | Default |
+| :--- | :--- |
+| GPU and endpoint | `--gpu 0 --port 8019` |
+| Sampling | `--seed 44 --temperature 0.1` |
+| Intervention | `--attention-layer 14 --controlled-tokens 32` (one-indexed layer) |
+| Token selection | All query heads, full greedy selection |
+
+Use different ports for simultaneous runs.
+
+</details>
 
 ### Answer protocols
 
@@ -122,17 +167,20 @@ tools. HallusionBench selects between Yes and No. OCRBench requests a direct
 transcription with a 256-token limit. A submitted answer is never replaced
 because it was incorrect. Failures and unresolved cases stay in the denominator.
 
-- `results.jsonl`, `scored_results.json` and `metrics.json` contain the original
-  rollouts and first-pass evaluation.
-- `direct_answer/` contains the separate combined metrics and per-question
-  decisions. Use `--no-direct-fallback` for first-pass evaluation only.
-- `run_config.json` and `rave_events.jsonl` record the configuration and
-  attention events. Keep outputs local.
+### Outputs
 
+| Files | Contents |
+| :--- | :--- |
+| `results.jsonl`, `scored_results.json`, `metrics.json` | Original rollouts and first-pass evaluation |
+| `direct_answer/` | Combined metrics and per-question decisions after recovery |
+| `run_config.json`, `rave_events.jsonl` | Configuration and attention events |
+
+Use `--no-direct-fallback` for first-pass evaluation only.
 Report the recovery rate and use the same protocol for a matched control.
 Do not attribute the effect of an extra answer request to attention reallocation.
 
 ## License
 
-See [LICENSE](LICENSE) and [NOTICE](NOTICE). Upstream agents, weights and
-benchmarks retain their own terms.
+RAVE is released under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE)
+for upstream projects. We do not redistribute checkpoints, benchmark data,
+generated predictions or experimental results.

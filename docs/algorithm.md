@@ -1,4 +1,8 @@
-# RAVE controller (version 2)
+# Rebalancing Attention over Visual Evidence
+
+[Project overview](../README.md) &middot; [Controller](../rave/server.py) &middot; [Figure PDF](assets/fig-method-1.pdf)
+
+[![RAVE recycles excess attention from the latest tool output and redistributes it across earlier visual evidence.](assets/fig-method-1.png)](assets/fig-method-1.pdf)
 
 The reference entry point is `rave/server.py`. It installs the RAVE controller
 in the Qwen2.5-VL hooks in `rave/attention_backend.py`. Run the server, not
