@@ -1,21 +1,14 @@
 #!/usr/bin/env python3
-"""Paper-aligned RAVE endpoint with a configurable greedy FPS budget.
-
-The existing maximum-chord RECALL endpoint remains unchanged.  This module
-reuses only its model loading, visual-token alignment, generation, and SDPA
-hook infrastructure.  Localization, historical-token scoring, and attention
-reallocation implement the RAVE definition used by the paper.
-"""
+"""Head-averaged RAVE with a smooth ranked-attention cutoff and greedy FPS."""
 
 from __future__ import annotations
 
 import argparse
-import math
 import sys
-from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 try:
@@ -25,9 +18,11 @@ except ImportError:
 
 
 METHOD_NAME = "rave_greedy_fps_attention"
-METHOD_VERSION = 1
-DEFAULT_GREEDY_BUDGET = 100
+METHOD_VERSION = 2
+DEFAULT_GREEDY_BUDGET = None
 ACTIVE_GREEDY_BUDGET: int | None = DEFAULT_GREEDY_BUDGET
+LOCALIZATION = "smoothed_cubic_bspline_curvature"
+HEAD_MODE = "mean"
 
 
 def _historical_names(
@@ -42,14 +37,26 @@ def _historical_names(
     return names
 
 
-def _curvature_head_plan(
+def _rank_curvature(y: torch.Tensor) -> torch.Tensor:
+    """Curvature of a uniform cubic B-spline at interior normalized ranks."""
+    # Smooth the control ordinates with a binomial filter, fixing both ends.
+    control = y.clone()
+    control[1:-1] = (y[:-2] + 2 * y[1:-1] + y[2:]) / 4
+    # Analytic first and second derivatives of the cubic basis at its knots.
+    dx = 1.0 / (y.numel() - 1)
+    first = (control[2:] - control[:-2]) / (2 * dx)
+    second = (control[2:] - 2 * control[1:-1] + control[:-2]) / (dx * dx)
+    return second.abs() / (1 + first.square()).pow(1.5)
+
+
+def _curvature_plan(
     current_attention: torch.Tensor,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Locate the ranked-curve knee independently for one attention head."""
+    """Locate the knee of the latest observation's head-mean attention."""
     token_count = int(current_attention.numel())
     if token_count < 3:
         return "current_crop_lt_3_tokens", None
-    sorted_attention, sorted_indices = torch.sort(
+    sorted_attention, _ = torch.sort(
         current_attention.float(), descending=True, stable=True
     )
     span = sorted_attention[0] - sorted_attention[-1]
@@ -57,10 +64,7 @@ def _curvature_head_plan(
         return "current_crop_attention_constant", None
 
     y = (sorted_attention - sorted_attention[-1]) / span
-    delta_x = 1.0 / float(token_count - 1)
-    first = (y[2:] - y[:-2]) / (2.0 * delta_x)
-    second = (y[2:] - 2.0 * y[1:-1] + y[:-2]) / (delta_x**2)
-    curvature = second.abs() / torch.pow(1.0 + first.square(), 1.5)
+    curvature = _rank_curvature(y)
     if not bool(torch.isfinite(curvature).all()):
         return "nonfinite_curvature", None
     internal_index = int(torch.argmax(curvature).item())
@@ -145,55 +149,49 @@ class GreedyGeometry:
 
     def _pairwise(self) -> torch.Tensor:
         if self.pairwise_distances is None:
-            similarity = self.historical @ self.historical.transpose(0, 1)
-            self.pairwise_distances = torch.clamp(1.0 - similarity, min=0.0)
+            # Cache the geometry once per tool return. Compute in blocks to
+            # avoid a quadratic allocation on the GPU alongside the KV cache.
+            n = self.historical_token_count
+            matrix = torch.empty((n, n), dtype=torch.float32, device="cpu")
+            block = max(1, 16_000_000 // n)
+            for start in range(0, n, block):
+                sim = self.historical[start : start + block] @ self.historical.T
+                matrix[start : start + block].copy_(sim.neg_().add_(1).clamp_min_(0))
+            self.pairwise_distances = matrix
         return self.pairwise_distances
 
-    def resolve_many(self, selected_keys: list[tuple[int, ...]]) -> None:
-        missing = list(dict.fromkeys(key for key in selected_keys if key not in self.results))
-        if not missing:
-            return
-        historical_count = self.historical_token_count
+    def resolve(self, selected_key: tuple[int, ...]) -> GreedyResult:
+        if selected_key in self.results:
+            return self.results[selected_key]
+        n = self.historical_token_count
         steps = self.selection_count
-        nearest = torch.stack([self._initial_nearest(key) for key in missing])
-        selected = torch.zeros_like(nearest, dtype=torch.bool)
-        diversity = torch.zeros_like(nearest)
-
-        # For large budgets, one historical-historical GEMM is much cheaper
-        # than repeating a hidden-size dot product for every head and step.
-        use_pairwise = steps * len(missing) >= historical_count
-        pairwise = self._pairwise() if use_pairwise else None
-        rows = torch.arange(len(missing), device=nearest.device)
-        for _ in range(steps):
-            candidates = nearest.masked_fill(selected, -1.0)
-            indices = torch.argmax(candidates, dim=1)
-            values = candidates[rows, indices]
-            diversity[rows, indices] = values
-            selected[rows, indices] = True
-            if pairwise is not None:
-                distance_to_new = pairwise[:, indices].transpose(0, 1)
-            else:
-                references = self.historical[indices]
-                distance_to_new = torch.clamp(
-                    1.0 - self.historical @ references.transpose(0, 1), min=0.0
-                ).transpose(0, 1)
-            nearest = torch.minimum(nearest, distance_to_new)
-        diversity[~selected] = nearest[~selected]
-
-        for index, key in enumerate(missing):
-            self.results[key] = GreedyResult(
-                distances=diversity[index],
-                selections=steps,
-                historical_tokens=historical_count,
-                used_pairwise_cache=use_pairwise,
-            )
-
-    def split(self, flat: torch.Tensor) -> dict[str, torch.Tensor]:
-        result: dict[str, torch.Tensor] = {}
-        offset = 0
-        for name, count in zip(self.historical_names, self.counts):
-            result[name] = flat[offset : offset + count]
-            offset += count
+        nearest = self._initial_nearest(selected_key)
+        # FPS is sequential. For a full traversal, scan contiguous host rows
+        # rather than launching multiple CUDA kernels per selected token.
+        use_pairwise = steps == n and n <= 32768
+        if use_pairwise:
+            pairwise = self._pairwise().numpy()
+            remaining = nearest.cpu().numpy()
+            distances = np.empty_like(remaining)
+            for _ in range(n):
+                index = remaining.argmax()
+                distances[index] = remaining[index]
+                remaining[index] = -1.0
+                np.minimum(remaining, pairwise[index], out=remaining)
+            diversity = torch.from_numpy(distances).to(nearest.device)
+        else:
+            # Linear workspace for long contexts or explicitly capped ablations.
+            diversity = torch.zeros_like(nearest)
+            for _ in range(steps):
+                index = nearest.argmax().view(1)
+                diversity.scatter_(0, index, nearest.gather(0, index))
+                nearest.index_fill_(0, index, -1.0)
+                reference = self.historical.index_select(0, index).squeeze(0)
+                distance = (1.0 - self.historical @ reference).clamp_min_(0)
+                nearest = torch.minimum(nearest, distance)
+            diversity = torch.where(nearest < 0, diversity, nearest)
+        result = GreedyResult(diversity, steps, n, use_pairwise)
+        self.results[selected_key] = result
         return result
 
 
@@ -206,32 +204,32 @@ def redistribute_attention(
     selected_heads: tuple[int, ...] | None = None,
     geometry: GreedyGeometry | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any], GreedyGeometry | None]:
-    """Apply paper RAVE independently to selected heads of ``[heads, keys]``."""
+    """Compute one shared plan and realize its mean update without negative heads."""
     if attention.ndim != 2:
         raise ValueError(f"attention must have shape [heads, keys], got {tuple(attention.shape)}")
     head_count = int(attention.shape[0])
     heads = tuple(range(head_count)) if selected_heads is None else selected_heads
-    if not heads:
-        raise ValueError("selected_heads must contain at least one head")
-    if len(set(heads)) != len(heads) or min(heads) < 0 or max(heads) >= head_count:
-        raise ValueError(
-            f"selected_heads must be unique zero-indexed values in [0, {head_count - 1}]"
-        )
+    if not heads or len(set(heads)) != len(heads) or min(heads) < 0 or max(heads) >= head_count:
+        raise ValueError("selected_heads must be nonempty, unique and in range")
+    if greedy_budget is not None and greedy_budget < 1:
+        raise ValueError("greedy_budget must be positive or None")
     historical_names = _historical_names(visual_features, latest)
+    telemetry = {
+        "applied": False,
+        "localization": LOCALIZATION,
+        "head_mode": HEAD_MODE,
+        "greedy_budget_requested": "all" if greedy_budget is None else greedy_budget,
+        "latest_crop": latest,
+        "historical_images": historical_names,
+        "heads_total": head_count,
+        "heads_selected": len(heads),
+        "selected_heads_zero_indexed": list(heads),
+        "heads_adjusted": 0,
+    }
     if not historical_names:
-        return attention, {
-            "applied": False,
-            "reason": "no_historical_visual_image",
-            "heads_total": head_count,
-            "heads_selected": len(heads),
-            "heads_adjusted": 0,
-        }, geometry
-    if latest not in source_positions:
-        raise RuntimeError(f"latest visual source {latest!r} has no token positions")
+        return attention, {**telemetry, "reason": "no_historical_visual_image"}, geometry
     if geometry is None:
-        geometry = GreedyGeometry(
-            visual_features, historical_names, latest, greedy_budget
-        )
+        geometry = GreedyGeometry(visual_features, historical_names, latest, greedy_budget)
     elif (
         geometry.historical_names != tuple(historical_names)
         or geometry.latest != latest
@@ -240,100 +238,60 @@ def redistribute_attention(
         raise ValueError("Greedy geometry does not match the current visual layout")
 
     current_positions = source_positions[latest]
-    current_attention = attention[:, current_positions]
-    plans = {head: _curvature_head_plan(current_attention[head]) for head in heads}
-    geometry.resolve_many(
-        [
-            plan["selected_key"]
-            for status, plan in plans.values()
-            if status == "planned" and plan is not None
-        ]
-    )
+    historical_positions = [p for name in historical_names for p in source_positions[name]]
+    head_idx = torch.tensor(heads, device=attention.device)
+    rows = attention.index_select(0, head_idx).float()
+    mean_row = rows.mean(dim=0)
+    current = mean_row[current_positions]
+    status, plan = _curvature_plan(current)
+    if plan is None:
+        return attention, {**telemetry, "reason": status}, geometry
 
-    adjusted = attention.float().clone()
-    head_records: list[dict[str, Any]] = []
-    for head in heads:
-        status, plan = plans[head]
-        if status != "planned" or plan is None:
-            head_records.append({"head": head, "status": status})
-            continue
-        greedy = geometry.results[plan["selected_key"]]
-        diversity = greedy.distances
-        historical_positions = [
-            position for name in historical_names for position in source_positions[name]
-        ]
-        original_historical_attention = attention[head, historical_positions].float()
-        sufficiency = 1.0 - original_historical_attention
-        diversity_mean = diversity.mean()
-        if not bool(diversity_mean > torch.finfo(torch.float32).eps):
-            head_records.append({"head": head, "status": "zero_diversity_mean"})
-            continue
-        gamma = sufficiency.mean() / diversity_mean
-        scores = gamma * diversity + sufficiency
-        offset = 0
-        normalized_parts: list[torch.Tensor] = []
-        for count in geometry.counts:
-            normalized_parts.append(scores[offset : offset + count] / float(count))
-            offset += count
-        normalized_scores = torch.cat(normalized_parts)
-        score_sum = normalized_scores.sum()
-        if not bool(score_sum > 0) or not bool(torch.isfinite(normalized_scores).all()):
-            head_records.append({"head": head, "status": "invalid_allocation_scores"})
-            continue
+    greedy = geometry.resolve(plan["selected_key"])
+    diversity = greedy.distances
+    sufficiency = 1.0 - mean_row[historical_positions]
+    if not bool(sufficiency.mean() > 0):
+        return attention, {**telemetry, "reason": "zero_sufficiency_mean"}, geometry
+    gamma = diversity.mean() / sufficiency.mean()
+    scores = gamma * sufficiency + diversity
+    normalized = torch.cat([
+        part / count for part, count in zip(scores.split(geometry.counts), geometry.counts)
+    ])
+    total = normalized.sum()
+    if not bool(torch.isfinite(total) & (total > 0)):
+        return attention, {**telemetry, "reason": "invalid_allocation_scores"}, geometry
+    weights = normalized / total
 
-        before_sum = adjusted[head].sum()
-        selected_indices = plan["selected_indices"]
-        selected_global = [
-            current_positions[int(index)] for index in selected_indices.tolist()
-        ]
-        adjusted[head, selected_global] = plan["tau"]
-        weights = normalized_scores / score_sum
-        adjusted[head, historical_positions] += plan["budget"] * weights
-        conservation_error = float((adjusted[head].sum() - before_sum).abs().item())
-        if bool((adjusted[head] < -1e-7).any()):
-            adjusted[head] = attention[head].float()
-            head_records.append({"head": head, "status": "negative_attention_rollback"})
-            continue
-        head_records.append(
-            {
-                "head": head,
-                "status": "adjusted",
-                "selected_latest_tokens": int(selected_indices.numel()),
-                "knee_rank_one_indexed": int(plan["knee_rank_one_indexed"]),
-                "maximum_curvature": float(plan["maximum_curvature"].item()),
-                "tau": float(plan["tau"].item()),
-                "recycled_budget": float(plan["budget"].item()),
-                "adaptive_gamma": float(gamma.item()),
-                "greedy_selections": greedy.selections,
-                "historical_tokens": greedy.historical_tokens,
-                "remaining_tokens_after_cap": greedy.historical_tokens - greedy.selections,
-                "used_pairwise_cache": greedy.used_pairwise_cache,
-                "conservation_error_fp32": conservation_error,
-            }
-        )
-
-    status_counts = Counter(record["status"] for record in head_records)
-    heads_adjusted = int(status_counts.get("adjusted", 0))
-    telemetry = {
-        "applied": heads_adjusted > 0,
-        "reason": "adjusted" if heads_adjusted else "all_heads_degenerate",
-        "localization": "discrete_maximum_curvature",
-        "head_mode": "independent",
-        "greedy_budget_requested": "all" if greedy_budget is None else greedy_budget,
-        "greedy_budget_resolved": geometry.selection_count,
-        "latest_crop": latest,
-        "historical_images": historical_names,
-        "historical_tokens": geometry.historical_token_count,
-        "heads_total": head_count,
-        "heads_selected": len(heads),
-        "selected_heads_zero_indexed": list(heads),
-        "heads_adjusted": heads_adjusted,
-        "head_status_counts": dict(status_counts),
-        "head_records": head_records,
-    }
-    if not heads_adjusted:
-        return attention, telemetry, geometry
-    return adjusted.to(attention.dtype), telemetry, geometry
+    # Scale each donor column by tau / mean_i. Its new mean is exactly tau;
+    # each head gives its own freed mass to the same distribution over H.
+    donors = [current_positions[i] for i in plan["selected_key"]]
+    donor_values = rows[:, donors]
+    capped = donor_values * (plan["tau"] / mean_row[donors])
+    budgets = (donor_values - capped).sum(dim=1, keepdim=True)
+    before = rows[:, historical_positions]
+    after = before + budgets * weights
+    rows[:, donors] = capped
+    rows[:, historical_positions] = after
+    adjusted = attention.clone()
+    adjusted.index_copy_(0, head_idx, rows.to(attention.dtype))
+    error = (after.sum(1) - before.sum(1) - budgets.squeeze(1)).abs().max()
+    telemetry.update({
+        "applied": True,
+        "reason": "adjusted",
+        "heads_adjusted": int((budgets > 0).sum().item()),
+        "selected_latest_tokens": len(donors),
+        "knee_rank_one_indexed": plan["knee_rank_one_indexed"],
+        "maximum_curvature": float(plan["maximum_curvature"].item()),
+        "tau": float(plan["tau"].item()),
+        "recycled_budget": float(plan["budget"].item()),
+        "adaptive_gamma": float(gamma.item()),
+        "greedy_budget_resolved": greedy.selections,
+        "historical_tokens": greedy.historical_tokens,
+        "remaining_tokens_after_cap": greedy.historical_tokens - greedy.selections,
+        "used_pairwise_cache": greedy.used_pairwise_cache,
+        "conservation_error_fp32": float(error.item()),
+    })
+    return adjusted, telemetry, geometry
 
 
 class RaveController(recall.MaximumChordDistanceController):
@@ -425,8 +383,8 @@ class RaveController(recall.MaximumChordDistanceController):
             {
                 "method": METHOD_NAME,
                 "version": METHOD_VERSION,
-                "localization": "discrete_maximum_curvature",
-                "head_mode": "independent",
+                "localization": LOCALIZATION,
+                "head_mode": HEAD_MODE,
                 "greedy_budget": (
                     "all" if self.greedy_budget is None else self.greedy_budget
                 ),
@@ -470,7 +428,7 @@ def run_self_tests() -> None:
         (adjusted_all, telemetry_all),
     ):
         assert telemetry["applied"]
-        assert telemetry["head_mode"] == "independent"
+        assert telemetry["head_mode"] == "mean"
         assert telemetry["heads_adjusted"] == row.shape[0]
         assert torch.allclose(adjusted.sum(dim=-1), row.sum(dim=-1), atol=1e-6)
         assert bool(torch.isfinite(adjusted).all())
@@ -487,7 +445,7 @@ def run_self_tests() -> None:
 
 def parse_wrapper_args() -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--greedy-budget", default=str(DEFAULT_GREEDY_BUDGET))
+    parser.add_argument("--greedy-budget", default="all")
     args, remaining = parser.parse_known_args()
     value = str(args.greedy_budget).strip().lower()
     if value == "all":

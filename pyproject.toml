@@ -17,4 +17,4 @@ classifiers = [
 ]
 
 [tool.setuptools]
-packages = ["rave", "evaluation", "evaluation.pixel_reasoner"]
+packages = ["rave", "evaluation"]

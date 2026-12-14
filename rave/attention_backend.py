@@ -413,7 +413,7 @@ class MaximumChordDistanceController:
     def __init__(
         self,
         layer_number: int = DEFAULT_LAYER,
-        controlled_tokens: int = 2,
+        controlled_tokens: int = DEFAULT_CONTROLLED_TOKENS,
         selected_heads: tuple[int, ...] | None = None,
         observe_only: bool = False,
     ) -> None:
@@ -637,7 +637,7 @@ def install_qwen_controller(
         key_count = int(key_states.shape[-2])
         is_prefill = query_count > 1 and key_count >= controller.expected_prefix_length
         is_decode = query_count == 1 and key_count >= controller.expected_prefix_length
-        if controller.enabled and (is_prefill or is_decode):
+        if controller.enabled and controller.steps_seen < controller.controlled_tokens and (is_prefill or is_decode):
             if feature_source is not None and not controller.visual_features:
                 controller.visual_features = feature_source.visual_features
             expanded_keys = qwen_module.repeat_kv(key_states, module.num_key_value_groups)
@@ -907,16 +907,14 @@ class MethodModel:
             remaining_seconds = max(0.0, self.args.sample_timeout_seconds - consumed_seconds)
             inputs, layout = self.prepare(messages)
             prompt_length = int(inputs.input_ids.shape[-1])
-            requested_stop = request.get("stop", [])
+            requested_stop = request.get("stop") or []
             if isinstance(requested_stop, str):
                 requested_stop = [requested_stop]
             stopping_criteria = ProtocolStoppingCriteria(
                 self.processor.tokenizer,
                 prompt_length,
                 time.monotonic() + min(self.args.round_timeout_seconds, remaining_seconds),
-                [str(value) for value in requested_stop if value]
-                if self.args.answer_protocol == "final-line"
-                else [],
+                [str(value) for value in requested_stop if value],
                 detect_final_answer=self.args.answer_protocol == "final-line",
             )
             for controller in self.controllers:
@@ -977,6 +975,10 @@ class MethodModel:
                 response = self.processor.tokenizer.decode(
                     generated_ids, skip_special_tokens=True
                 )
+                if stopping_criteria.reason == "request_stop_string":
+                    # The agent adds the closing code tag when processing a stop.
+                    for stop in stopping_criteria.stop_strings:
+                        response = response.partition(stop)[0]
                 generated_token_count = int(generated_ids.numel())
                 generation_stop_reason = stopping_criteria.reason
             generation_seconds = time.monotonic() - generation_started
@@ -987,6 +989,9 @@ class MethodModel:
                 "request_id": request.get("request_id"),
                 "sample_fingerprint_sha256": fingerprint,
                 "sampling_seed": sample_seed,
+                "temperature": temperature,
+                "top_p": float(request.get("top_p", 1.0) or 1.0),
+                "top_k": int(request.get("top_k", 0) or 0),
                 "method": METHOD_NAME,
                 "method_version": METHOD_VERSION,
                 "controller_disabled": self.args.disable_controller,
@@ -1198,7 +1203,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--controlled-tokens",
         type=int,
-        default=2,
+        default=DEFAULT_CONTROLLED_TOKENS,
         help=(
             "Number of post-tool prediction steps to control. Set this to the "
             "per-turn generation limit to control all generated tokens."

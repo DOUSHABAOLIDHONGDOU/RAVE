@@ -8,6 +8,8 @@ which are not redistributed in this repository:
   https://github.com/Visual-Agent/DeepEyesV2
 - PyVision-RL, RAGEN.AI / Agents-X, MIT License
   https://github.com/agents-x-project/PyVision-RL
+- PyVision-RL-Eval, Agents-X
+  https://github.com/agents-x-project/PyVision-RL-Eval
 - Pixel-Reasoner, TIGER Lab, MIT License
   https://github.com/TIGER-AI-Lab/Pixel-Reasoner
 
